@@ -1,74 +1,143 @@
+import { execFileSync, type ExecFileSyncOptions } from 'node:child_process';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import React from 'react';
 import { render } from 'ink';
 import { App } from './App.js';
-import { readFileSync, unlinkSync, existsSync, writeFileSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+import { ACTION_FILE } from './lib/runtime.js';
 
-const RESUME_FILE = '/tmp/qoder-agent-views-resume';
+interface AttachAction {
+  type: 'attach';
+  id: string;
+  cwd: string;
+  tmuxName?: string;
+}
 
 if (!process.stdin.isTTY) {
-  console.error('Error: qodercli agent-views requires an interactive terminal (TTY).');
-  console.error('Please run it directly in your terminal, not through a pipe.');
+  console.error('Error: qoder-agents requires an interactive terminal (TTY).');
   process.exit(1);
 }
 
-function tmuxName(sessionId: string): string {
-  return `qoder-${sessionId.slice(0, 8)}`;
+function defaultTmuxName(sessionId: string): string {
+  return `qoder-view-${sessionId.slice(0, 12)}`;
 }
 
-function attachSession(sessionId: string, cmd: string): void {
-  const name = tmuxName(sessionId);
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
 
-  // Check if tmux session already exists
-  let exists = false;
+function tmuxSocketArgs(): string[] {
+  const socket = process.env.TMUX?.split(',')[0];
+  return socket ? ['-S', socket] : [];
+}
+
+function tmux(args: string[], options: ExecFileSyncOptions = {}): Buffer | string {
+  return execFileSync('tmux', [...tmuxSocketArgs(), ...args], options);
+}
+
+function tmuxExists(name: string): boolean {
   try {
-    execSync(`tmux has-session -t ${name} 2>/dev/null`, { stdio: 'ignore' });
-    exists = true;
-  } catch {}
+    tmux(['has-session', '-t', name], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-  if (!exists) {
-    // Create new detached tmux session with qodercli running inside
-    const escapedCmd = cmd.replace(/'/g, "'\\''");
-    execSync(`tmux new-session -d -s ${name} '${escapedCmd}'`, { stdio: 'ignore' });
+function currentLeftBinding(): string | null {
+  try {
+    const bindings = tmux(['list-keys', '-T', 'root'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).toString().trim();
+    return bindings.split('\n').find(line => /^bind-key\s+-T\s+root\s+Left\b/.test(line)) || null;
+  } catch {
+    return null;
+  }
+}
+
+function restoreLeftBinding(binding: string | null): void {
+  try {
+    if (binding) tmux(['source-file', '-'], { input: `${binding}\n` });
+    else tmux(['unbind-key', '-n', 'Left'], { stdio: 'ignore' });
+  } catch {}
+}
+
+function termHasClear(term: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  if (!term) return false;
+  try {
+    const output = execFileSync('infocmp', [term], {
+      encoding: 'utf8',
+      env,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1000,
+    });
+    return /(^|[,\s])clear=/.test(output);
+  } catch {
+    return false;
+  }
+}
+
+function attachEnvironment(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.TMUX;
+  if (termHasClear(env.TERM, env)) return env;
+  for (const term of ['screen-256color', 'xterm-256color', 'xterm']) {
+    if (termHasClear(term, { ...env, TERM: term })) {
+      env.TERM = term;
+      return env;
+    }
+  }
+  env.TERM = 'screen-256color';
+  return env;
+}
+
+function attachSession(action: AttachAction): void {
+  const existingName = action.tmuxName && !action.tmuxName.startsWith('qoder-agent-') &&
+    tmuxExists(action.tmuxName) ? action.tmuxName : undefined;
+  const name = existingName || defaultTmuxName(action.id);
+
+  if (!tmuxExists(name)) {
+    const qoder = process.env.QODERCLI_BIN || process.env.QODER_BIN || 'qodercli';
+    const command = [
+      'exec',
+      shellQuote(qoder),
+      '--resume',
+      shellQuote(action.id),
+      '--cwd',
+      shellQuote(action.cwd),
+    ].join(' ');
+    tmux(['new-session', '-d', '-s', name, '-c', action.cwd, command], { stdio: 'ignore' });
   }
 
-  // Bind Left arrow to detach for easy return to dashboard
-  try { execSync('tmux bind-key -n Left detach-client', { stdio: 'ignore' }); } catch {}
-
-  // Attach to the session
+  const previousLeftBinding = currentLeftBinding();
   try {
-    execSync(`tmux attach -t ${name}`, { stdio: 'inherit' });
-  } catch {}
-
-  // Unbind Left after detach
-  try { execSync('tmux unbind-key -n Left 2>/dev/null', { stdio: 'ignore' }); } catch {}
+    tmux(['bind-key', '-n', 'Left', 'detach-client'], { stdio: 'ignore' });
+    tmux(['attach', '-t', name], { stdio: 'inherit', env: attachEnvironment() });
+  } finally {
+    restoreLeftBinding(previousLeftBinding);
+  }
 }
 
-async function main() {
+async function main(): Promise<void> {
   while (true) {
-    if (existsSync(RESUME_FILE)) {
-      unlinkSync(RESUME_FILE);
-    }
-
-    const instance = render(React.createElement(App));
+    if (existsSync(ACTION_FILE)) unlinkSync(ACTION_FILE);
+    const instance = render(React.createElement(App), { exitOnCtrlC: false });
     await instance.waitUntilExit();
+    if (!existsSync(ACTION_FILE)) break;
 
-    if (existsSync(RESUME_FILE)) {
-      const data = readFileSync(RESUME_FILE, 'utf8').trim();
-      unlinkSync(RESUME_FILE);
-      // Format: <sessionId>|<cmd>
-      const sepIdx = data.indexOf('|');
-      if (sepIdx > 0) {
-        const sessionId = data.slice(0, sepIdx);
-        const cmd = data.slice(sepIdx + 1);
-        attachSession(sessionId, cmd);
-        // Clear terminal for clean dashboard re-render
-        process.stdout.write('\x1b[2J\x1b[3J\x1b[H');
-      }
-    } else {
-      break;
+    try {
+      const action = JSON.parse(readFileSync(ACTION_FILE, 'utf8')) as AttachAction;
+      unlinkSync(ACTION_FILE);
+      if (action.type === 'attach') attachSession(action);
+      process.stdout.write('\x1b[2J\x1b[3J\x1b[H');
+    } catch (error) {
+      if (existsSync(ACTION_FILE)) unlinkSync(ACTION_FILE);
+      console.error(`Unable to open session: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 }
 
-main();
+main().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});

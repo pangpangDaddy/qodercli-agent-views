@@ -1,80 +1,46 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+set -euo pipefail
 
-AGENT_VIEWS_DIR="$HOME/.qoder/agent-views"
-QODERCLI_BIN="$HOME/.local/bin/qodercli"
-QODERCLI_REAL_DIR="$HOME/.qoder/bin/qodercli"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+BIN_DIR="${HOME}/.local/bin"
 
-# Find the latest qodercli version
-LATEST_VERSION=$(ls "$QODERCLI_REAL_DIR" | grep -E '^qodercli-[0-9]' | sort -V | tail -1)
-if [ -z "$LATEST_VERSION" ]; then
-  echo "Error: Cannot find qodercli binary in $QODERCLI_REAL_DIR"
-  exit 1
-fi
-REAL_QODERCLI="$QODERCLI_REAL_DIR/$LATEST_VERSION"
-echo "Detected qodercli version: $LATEST_VERSION"
+command -v qodercli >/dev/null || { echo "Error: qodercli is not installed or not on PATH" >&2; exit 1; }
+command -v tmux >/dev/null || { echo "Error: tmux is required" >&2; exit 1; }
+command -v node >/dev/null || { echo "Error: Node.js is required" >&2; exit 1; }
 
-# Build the project
-echo "Building agent-views..."
-cd "$AGENT_VIEWS_DIR"
-npm install --silent 2>/dev/null
-npm run build
-
-# Check if current qodercli is already a wrapper
-if [ -f "$QODERCLI_BIN" ] && head -1 "$QODERCLI_BIN" 2>/dev/null | grep -q '^#!/bin/bash'; then
-  echo "Wrapper already installed, updating..."
-  # Extract REAL_QODERCLI from existing wrapper if version changed
-else
-  # Back up the existing symlink/binary
-  echo "Backing up existing qodercli to $QODERCLI_BIN.real"
-  mv "$QODERCLI_BIN" "$QODERCLI_BIN.real"
-fi
-
-# Write the wrapper script
-cat > "$QODERCLI_BIN" << 'WRAPPER'
-#!/bin/bash
-AGENT_VIEWS_DIR="$HOME/.qoder/agent-views"
-
-if [ "$1" = "agent-views" ]; then
-  shift
-  exec node "$AGENT_VIEWS_DIR/dist/index.js" "$@"
-fi
-
-# Find and run the real qodercli binary
-REAL_QODERCLI=""
-if [ -f "$HOME/.local/bin/qodercli.real" ]; then
-  REAL_QODERCLI="$HOME/.local/bin/qodercli.real"
-elif [ -f "$HOME/.qoder/bin/qodercli/qodercli-1.0.24" ]; then
-  REAL_QODERCLI="$HOME/.qoder/bin/qodercli/qodercli-1.0.24"
-else
-  # Find latest version
-  LATEST=$(ls "$HOME/.qoder/bin/qodercli/" 2>/dev/null | grep -E '^qodercli-[0-9]' | sort -V | tail -1)
-  if [ -n "$LATEST" ]; then
-    REAL_QODERCLI="$HOME/.qoder/bin/qodercli/$LATEST"
+# v1.0 replaced qodercli with a wrapper. Restore the newest managed Qoder
+# binary when that exact legacy wrapper is still present.
+QODERCLI_PATH="$(command -v qodercli)"
+if head -c 512 "$QODERCLI_PATH" 2>/dev/null | grep -aq 'AGENT_VIEWS_DIR=.*\.qoder/agent-views'; then
+  QODERCLI_REAL_DIR="$HOME/.qoder/bin/qodercli"
+  LATEST_QODERCLI="$(node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const dir = process.argv[1];
+    try {
+      const names = fs.readdirSync(dir)
+        .filter(name => /^qodercli-[0-9]/.test(name))
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+      if (names.length) process.stdout.write(path.join(dir, names.at(-1)));
+    } catch {}
+  ' "$QODERCLI_REAL_DIR")"
+  if [ -n "$LATEST_QODERCLI" ]; then
+    ln -sfn "$LATEST_QODERCLI" "$QODERCLI_PATH"
+    echo "Restored Qoder CLI: $QODERCLI_PATH -> $LATEST_QODERCLI"
+  elif [ -e "$QODERCLI_PATH.real" ]; then
+    mv -f "$QODERCLI_PATH.real" "$QODERCLI_PATH"
+    echo "Restored Qoder CLI from: $QODERCLI_PATH.real"
+  else
+    echo "Error: legacy qodercli wrapper found, but the original Qoder CLI is unavailable" >&2
+    exit 1
   fi
 fi
 
-if [ -z "$REAL_QODERCLI" ]; then
-  echo "Error: Cannot find qodercli binary" >&2
-  exit 1
-fi
+cd "$ROOT"
+npm install
+npm run build
+mkdir -p "$BIN_DIR"
+ln -sfn "$ROOT/bin/qoder-agents" "$BIN_DIR/qoder-agents"
 
-exec "$REAL_QODERCLI" "$@"
-WRAPPER
-
-chmod +x "$QODERCLI_BIN"
-
-# If backup is a symlink, resolve it
-if [ -L "$QODERCLI_BIN.real" ]; then
-  RESOLVED=$(readlink -f "$QODERCLI_BIN.real")
-  rm "$QODERCLI_BIN.real"
-  ln -s "$RESOLVED" "$QODERCLI_BIN.real"
-fi
-
-echo ""
-echo "Setup complete!"
-echo "  - Agent views installed at: $AGENT_VIEWS_DIR"
-echo "  - Wrapper installed at: $QODERCLI_BIN"
-echo "  - Real qodercli backed up at: $QODERCLI_BIN.real"
-echo ""
-echo "Usage: qodercli agent-views"
+echo "Installed: $BIN_DIR/qoder-agents"
+echo "Run: qoder-agents"
