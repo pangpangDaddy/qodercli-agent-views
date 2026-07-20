@@ -74,6 +74,7 @@ When upgrading from v1.0, `setup.sh` also detects the old Agent Views wrapper an
 
 ## Behavior
 
+- Sessions are grouped by state (Needs input / Working / Completed) by default, with the latest activity right-aligned on each row; `Ctrl-S` switches to folder grouping.
 - New tasks run as `qodercli -p --session-id ...` inside tmux.
 - Replies run as `qodercli -p --resume ...` inside tmux.
 - Background tasks run in YOLO mode (`--permission-mode bypass_permissions`) by default so unattended work never blocks on permission prompts. Set `QODER_AGENT_VIEWS_PERMISSION_MODE` to choose another mode.

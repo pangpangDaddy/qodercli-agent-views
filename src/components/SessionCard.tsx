@@ -48,8 +48,47 @@ export const SessionCard = React.memo(function SessionCard({
     : session.isPending && session.isRunning
       ? 'starting…'
       : session.detail;
+
+  if (!showStatus) {
+    const rightWidth = Math.min(stringWidth(detail), Math.max(8, Math.floor(width * 0.3)));
+    const clippedRight = truncate(detail, rightWidth);
+    const leftMax = Math.max(2, width - stringWidth(clippedRight) - 1);
+    const middle = renaming || session.title === session.displayName ? '' : session.title;
+    const clippedName = truncate(name, Math.max(0, leftMax - 2));
+    const middleWidth = Math.max(0, leftMax - 2 - stringWidth(clippedName) - (middle ? 1 : 0));
+    const clippedMiddle = truncate(middle, middleWidth);
+    const leftWidth = Math.min(
+      leftMax,
+      2 + stringWidth(clippedName) + (clippedMiddle ? 1 + stringWidth(clippedMiddle) : 0) + (renaming ? 1 : 0),
+    );
+    const fillWidth = Math.max(1, width - leftWidth - stringWidth(clippedRight));
+    const resting = session.status === 'completed'
+      || session.status === 'failed'
+      || session.status === 'stopped';
+    return (
+      <Text wrap="truncate-end">
+        <Text color={iconColor} backgroundColor={bg}>{icon} </Text>
+        <Text
+          bold
+          color={isSelected || !resting ? CLAUDE_WHITE : CLAUDE_GRAY}
+          backgroundColor={bg}
+        >
+          {clippedName}
+        </Text>
+        {renaming ? <Text inverse backgroundColor={bg}> </Text> : null}
+        {clippedMiddle ? (
+          <Text color={CLAUDE_GRAY} backgroundColor={bg}>{` ${clippedMiddle}`}</Text>
+        ) : null}
+        <Text backgroundColor={bg}>{' '.repeat(fillWidth)}</Text>
+        <Text color={deleteArmed ? CLAUDE_FAILED : CLAUDE_GRAY} backgroundColor={bg}>
+          {clippedRight}
+        </Text>
+      </Text>
+    );
+  }
+
   const time = formatRelativeTime(session.updatedAt);
-  const statusPart = showStatus ? ` ${statusLabel(session.status)} · ` : ' ';
+  const statusPart = ` ${statusLabel(session.status)} · `;
   const fixedWidth = 2 + labelWidth + stringWidth(statusPart) + stringWidth(time);
   const detailWidth = Math.max(0, width - fixedWidth - 1);
   const clippedDetail = truncate(detail, detailWidth);
@@ -77,12 +116,8 @@ export const SessionCard = React.memo(function SessionCard({
         </Text>
       )}
       <Text backgroundColor={bg}>{' '}</Text>
-      {showStatus ? (
-        <>
-          <Text color={iconColor} backgroundColor={bg}>{statusLabel(session.status)}</Text>
-          <Text color={CLAUDE_GRAY} backgroundColor={bg}> · </Text>
-        </>
-      ) : null}
+      <Text color={iconColor} backgroundColor={bg}>{statusLabel(session.status)}</Text>
+      <Text color={CLAUDE_GRAY} backgroundColor={bg}> · </Text>
       <Text color={deleteArmed ? CLAUDE_FAILED : CLAUDE_GRAY} backgroundColor={bg}>
         {clippedDetail}
       </Text>

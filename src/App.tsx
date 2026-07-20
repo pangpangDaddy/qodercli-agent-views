@@ -42,7 +42,7 @@ import {
 } from './lib/theme.js';
 import type { DashboardInfo, GroupMode, SessionInfo, SessionStatus } from './lib/types.js';
 
-const GROUP_MODES: GroupMode[] = ['folder', 'state'];
+const GROUP_MODES: GroupMode[] = ['state', 'folder'];
 
 function positiveNumber(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
@@ -388,7 +388,7 @@ export function App(): React.ReactElement {
     permissionLabel: 'default',
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [groupMode, setGroupMode] = useState<GroupMode>('folder');
+  const [groupMode, setGroupMode] = useState<GroupMode>('state');
   const [filterMode, setFilterMode] = useState<SessionFilterMode>(DEFAULT_FILTER_MODE);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
