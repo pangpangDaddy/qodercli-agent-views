@@ -18,6 +18,7 @@ const PROJECTS_DIR = join(QODER_DIR, 'projects');
 const SETTINGS_FILE = join(QODER_DIR, 'settings.json');
 const ACTIVE_THRESHOLD_MS = 60_000;
 const RECENT_THRESHOLD_MS = 3_600_000;
+const WORKING_GRACE_MS = 5 * 60_000;
 const PENDING_GRACE_MS = 60_000;
 const TRANSCRIPT_HEAD_BYTES = 64 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
@@ -219,8 +220,23 @@ export function structuredTitleFromContent(content: unknown): string {
   return '';
 }
 
+function replaceRepoUrls(text: string): string {
+  return text.replace(
+    /(?:git@[\w.-]+:[^\s，,。；;]+|(?:https?|ssh):\/\/[^\s，,。；;]+)/gi,
+    url => {
+      const path = url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/^git@[^:]+:/i, '');
+      const segments = path.split('/').filter(Boolean);
+      const last = (segments.at(-1) || '')
+        .replace(/\.git$/i, '')
+        .replace(/[?#].*$/, '')
+        .replace(/[。，,；;、）)\]]+$/, '');
+      return last || url;
+    },
+  );
+}
+
 export function summarizeSessionTitle(text: string): string {
-  let value = cleanText(unwrapTaskText(text))
+  let value = replaceRepoUrls(cleanText(unwrapTaskText(text)))
     .replace(/^#+\s*/, '')
     .replace(/^(?:请帮忙|请帮我|麻烦帮忙|麻烦|帮忙|帮我)\s*/, '')
     .trim();
@@ -302,9 +318,12 @@ async function extractFromTranscript(transcriptPath: string): Promise<Transcript
       const taskText = role === 'user' ? summarizeSessionTitle(rawText) : text;
       if (role === 'user' && !meaningfulUserText(taskText)) continue;
       if (role !== 'user' && role !== 'assistant') continue;
-      if (role === 'user' && title === 'Untitled' && !isSlashCommand(taskText)) {
-        title = taskText;
-        preferStructuredTitle = shouldPreferStructuredTitle(rawText);
+      if (role === 'user' && !isSlashCommand(taskText)) {
+        const substantial = title === 'Untitled' ? taskText.length >= 3 : taskText.length >= 8;
+        if (substantial) {
+          title = taskText;
+          preferStructuredTitle = shouldPreferStructuredTitle(rawText);
+        }
       }
       lastMessageRole = role;
       lastMessagePreview = truncate(text, 360);
@@ -386,8 +405,9 @@ export function determineStatus(options: {
   updatedAt: number;
   now?: number;
 }): SessionStatus {
-  if (options.isRunning || options.hasRunningAgents) return 'working';
   const now = options.now ?? Date.now();
+  if (options.hasRunningAgents) return 'working';
+  if (options.isRunning && now - options.updatedAt < WORKING_GRACE_MS) return 'working';
   const isRecent = now - options.updatedAt < RECENT_THRESHOLD_MS;
   if (isRecent && options.lastMessageRole === 'user') return 'working';
   if (isRecent && options.lastMessageRole === 'assistant') return 'needs_input';
@@ -501,7 +521,7 @@ function pendingSession(job: PendingJob, running: boolean): SessionInfo {
     totalToolCalls: 0,
     quest: false,
     isActive: true,
-    status: running ? 'working' : 'completed',
+    status: running ? 'working' : 'failed',
     isRunning: running,
     isPending: true,
     isPinned: false,
@@ -552,12 +572,14 @@ export async function scanSessions(): Promise<SessionInfo[]> {
       totalToolCalls,
       quest: raw?.quest || false,
       isActive: Date.now() - updatedAt < ACTIVE_THRESHOLD_MS,
-      status: determineStatus({
-        isRunning: Boolean(tmuxName),
-        hasRunningAgents: agents.some(agent => agent.status === 'running'),
-        lastMessageRole: transcript.lastMessageRole,
-        updatedAt,
-      }),
+      status: preference.stopped && !tmuxName
+        ? 'stopped'
+        : determineStatus({
+          isRunning: Boolean(tmuxName),
+          hasRunningAgents: agents.some(agent => agent.status === 'running'),
+          lastMessageRole: transcript.lastMessageRole,
+          updatedAt,
+        }),
       isRunning: Boolean(tmuxName),
       isPending: false,
       isPinned: preference.pinned === true,
@@ -590,7 +612,9 @@ export async function scanSessions(): Promise<SessionInfo[]> {
   const statusOrder: Record<SessionStatus, number> = {
     needs_input: 0,
     working: 1,
-    completed: 2,
+    stopped: 2,
+    failed: 3,
+    completed: 4,
   };
   return sessions.sort((a, b) =>
     Number(b.isPinned) - Number(a.isPinned) ||

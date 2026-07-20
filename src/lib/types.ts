@@ -1,4 +1,4 @@
-export type SessionStatus = 'needs_input' | 'working' | 'completed';
+export type SessionStatus = 'needs_input' | 'working' | 'completed' | 'failed' | 'stopped';
 export type GroupMode = 'state' | 'folder';
 
 export interface AgentInfo {
@@ -52,6 +52,7 @@ export interface SessionPreference {
   pinned?: boolean;
   hidden?: boolean;
   order?: number;
+  stopped?: boolean;
 }
 
 export interface PendingJob {

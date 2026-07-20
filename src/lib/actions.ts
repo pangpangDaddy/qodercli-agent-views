@@ -20,6 +20,10 @@ function qoderBinary(): string {
   return process.env.QODERCLI_BIN || process.env.QODER_BIN || 'qodercli';
 }
 
+function backgroundPermissionMode(): string {
+  return process.env.QODER_AGENT_VIEWS_PERMISSION_MODE?.trim() || 'bypass_permissions';
+}
+
 function startTmux(name: string, cwd: string, command: string): void {
   execFileSync('tmux', ['new-session', '-d', '-s', name, '-c', cwd, command], {
     stdio: 'ignore',
@@ -67,7 +71,7 @@ export function createBackgroundTask(prompt: string, cwd: string): void {
       sessionId: id,
       logPath,
       resume: false,
-      permissionMode: process.env.QODER_AGENT_VIEWS_PERMISSION_MODE?.trim(),
+      permissionMode: backgroundPermissionMode(),
     }));
   } catch (error) {
     removePendingJob(id);
@@ -94,8 +98,9 @@ export function replyInBackground(session: SessionInfo, prompt: string): void {
     sessionId: session.id,
     logPath,
     resume: true,
-    permissionMode: process.env.QODER_AGENT_VIEWS_PERMISSION_MODE?.trim(),
+    permissionMode: backgroundPermissionMode(),
   }));
+  updatePreference(session.id, current => ({ ...current, stopped: undefined }));
 }
 
 export function renameSession(sessionId: string, name: string): void {
@@ -141,4 +146,21 @@ export function killSession(session: SessionInfo): void {
       execFileSync('tmux', ['kill-session', '-t', name], { stdio: 'ignore' });
     } catch {}
   }
+}
+
+export function stopSessions(sessions: SessionInfo[]): void {
+  const state = readState();
+  for (const session of sessions) {
+    killSession(session);
+    state.sessions[session.id] = { ...state.sessions[session.id], stopped: true };
+  }
+  writeState(state);
+}
+
+export function reorderSessions(orderedIds: string[]): void {
+  const state = readState();
+  orderedIds.forEach((id, index) => {
+    state.sessions[id] = { ...state.sessions[id], order: index + 1 };
+  });
+  writeState(state);
 }

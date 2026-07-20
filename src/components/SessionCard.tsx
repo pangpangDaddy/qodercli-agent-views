@@ -1,14 +1,28 @@
 import React from 'react';
-import { Box, Text } from 'ink';
+import { Text } from 'ink';
+import stringWidth from 'string-width';
 import type { SessionInfo } from '../lib/types.js';
-import { formatRelativeTime, statusColor, statusIcon, truncate } from '../lib/format.js';
-import { QODER_PINK } from '../lib/theme.js';
+import {
+  formatRelativeTime,
+  padToWidth,
+  statusColor,
+  statusIcon,
+  statusLabel,
+  truncate,
+} from '../lib/format.js';
+import {
+  CLAUDE_FAILED,
+  CLAUDE_GRAY,
+  CLAUDE_SELECTION_BG,
+  CLAUDE_WHITE,
+} from '../lib/theme.js';
 
 interface SessionCardProps {
   session: SessionInfo;
   isSelected: boolean;
   labelWidth: number;
-  detailWidth: number;
+  width: number;
+  showStatus: boolean;
   renameDraft?: string;
   deleteArmed?: boolean;
 }
@@ -17,46 +31,63 @@ export const SessionCard = React.memo(function SessionCard({
   session,
   isSelected,
   labelWidth,
-  detailWidth,
+  width,
+  showStatus,
   renameDraft,
   deleteArmed,
 }: SessionCardProps): React.ReactElement {
-  const name = renameDraft === undefined ? session.displayName : `${renameDraft}█`;
+  const bg = isSelected ? CLAUDE_SELECTION_BG : undefined;
+  const icon = statusIcon(session.status);
+  const iconColor = statusColor(session.status);
+  const renaming = renameDraft !== undefined;
+  const name = renaming ? renameDraft : session.displayName;
   const detail = deleteArmed
-    ? 'ctrl+x again to delete'
+    ? session.isRunning || session.status === 'working' || session.status === 'stopped'
+      ? 'stopped · ctrl+x again to delete'
+      : 'ctrl+x again to delete'
     : session.isPending && session.isRunning
       ? 'starting…'
       : session.detail;
-  const icon = session.status === 'working' ? '●' : statusIcon(session.status);
+  const time = formatRelativeTime(session.updatedAt);
+  const statusPart = showStatus ? ` ${statusLabel(session.status)} · ` : ' ';
+  const fixedWidth = 2 + labelWidth + stringWidth(statusPart) + stringWidth(time);
+  const detailWidth = Math.max(0, width - fixedWidth - 1);
+  const clippedDetail = truncate(detail, detailWidth);
+  const fillWidth = Math.max(
+    0,
+    width - fixedWidth - stringWidth(clippedDetail),
+  );
 
   return (
-    <Box width="100%">
-      <Box width={labelWidth} flexShrink={0}>
-        <Text color={isSelected ? QODER_PINK : undefined}>{isSelected ? '› ' : '  '}</Text>
-        <Text
-          color={statusColor(session.status)}
-          bold={isSelected}
-          dimColor={!isSelected && session.status === 'completed'}
-        >
-          {icon}
+    <Text wrap="truncate-end">
+      <Text color={iconColor} backgroundColor={bg}>{icon} </Text>
+      {renaming ? (
+        <>
+          <Text color={CLAUDE_WHITE} backgroundColor={bg}>
+            {truncate(name, Math.max(0, labelWidth - 1))}
+          </Text>
+          <Text inverse backgroundColor={bg}> </Text>
+          <Text backgroundColor={bg}>
+            {' '.repeat(Math.max(0, labelWidth - 1 - stringWidth(truncate(name, Math.max(0, labelWidth - 1)))))}
+          </Text>
+        </>
+      ) : (
+        <Text color={isSelected ? CLAUDE_WHITE : CLAUDE_GRAY} backgroundColor={bg}>
+          {padToWidth(name, labelWidth)}
         </Text>
-        <Text
-          bold={isSelected}
-          dimColor={!isSelected}
-          inverse={renameDraft !== undefined}
-          wrap="truncate"
-        >
-          {' '}{truncate(name, Math.max(1, labelWidth - 4))}
-        </Text>
-      </Box>
-      <Box flexGrow={1} width={0} paddingLeft={2}>
-        <Text color={deleteArmed ? 'red' : undefined} dimColor={!deleteArmed} wrap="truncate">
-          {truncate(detail || ' ', detailWidth)}
-        </Text>
-      </Box>
-      <Box width={5} flexShrink={0} paddingLeft={1} justifyContent="flex-end">
-        <Text dimColor>{formatRelativeTime(session.updatedAt)}</Text>
-      </Box>
-    </Box>
+      )}
+      <Text backgroundColor={bg}>{' '}</Text>
+      {showStatus ? (
+        <>
+          <Text color={iconColor} backgroundColor={bg}>{statusLabel(session.status)}</Text>
+          <Text color={CLAUDE_GRAY} backgroundColor={bg}> · </Text>
+        </>
+      ) : null}
+      <Text color={deleteArmed ? CLAUDE_FAILED : CLAUDE_GRAY} backgroundColor={bg}>
+        {clippedDetail}
+      </Text>
+      <Text backgroundColor={bg}>{' '.repeat(fillWidth)}</Text>
+      <Text color={CLAUDE_GRAY} backgroundColor={bg}>{time}</Text>
+    </Text>
   );
 });

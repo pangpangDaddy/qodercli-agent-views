@@ -92,8 +92,9 @@ function attachEnvironment(): NodeJS.ProcessEnv {
 }
 
 function attachSession(action: AttachAction): void {
-  const existingName = action.tmuxName && !action.tmuxName.startsWith('qoder-agent-') &&
-    tmuxExists(action.tmuxName) ? action.tmuxName : undefined;
+  const existingName = action.tmuxName && tmuxExists(action.tmuxName)
+    ? action.tmuxName
+    : undefined;
   const name = existingName || defaultTmuxName(action.id);
 
   if (!tmuxExists(name)) {

@@ -15,7 +15,7 @@ test('running tmux and subagents take precedence over transcript roles', () => {
     isRunning: true,
     hasRunningAgents: false,
     lastMessageRole: 'assistant',
-    updatedAt: 0,
+    updatedAt: now - 1_000,
     now,
   }), 'working');
   assert.equal(determineStatus({
@@ -25,6 +25,30 @@ test('running tmux and subagents take precedence over transcript roles', () => {
     updatedAt: 0,
     now,
   }), 'working');
+});
+
+test('an idle live session falls back to transcript-derived states', () => {
+  assert.equal(determineStatus({
+    isRunning: true,
+    hasRunningAgents: false,
+    lastMessageRole: 'assistant',
+    updatedAt: now - 10 * 60_000,
+    now,
+  }), 'needs_input');
+  assert.equal(determineStatus({
+    isRunning: true,
+    hasRunningAgents: false,
+    lastMessageRole: 'user',
+    updatedAt: now - 10 * 60_000,
+    now,
+  }), 'working');
+  assert.equal(determineStatus({
+    isRunning: true,
+    hasRunningAgents: false,
+    lastMessageRole: 'assistant',
+    updatedAt: 0,
+    now,
+  }), 'completed');
 });
 
 test('recent assistant output awaits input while old turns are completed', () => {
@@ -95,6 +119,18 @@ test('code review prompts use the changed file and purpose', () => {
   assert.equal(
     summarizeSessionTitle(prompt),
     'PipelineScheduler 补偿任务状态一致性检查 CR',
+  );
+});
+
+test('repository URLs in prompts collapse to the repo name', () => {
+  const sshTitle = summarizeSessionTitle(
+    'git@github.com:pangpangDaddy/qodercli-agent-views.git 继续优化，体验要逼近claude agents',
+  );
+  assert.ok(sshTitle.startsWith('qodercli-agent-views 继续优化'));
+  assert.ok(!sshTitle.includes('git@'));
+  assert.equal(
+    summarizeSessionTitle('看一下 https://github.com/foo/bar-utils.git 这个项目'),
+    '看一下 bar-utils 这个项目',
   );
 });
 

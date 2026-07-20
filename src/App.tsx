@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { Box, Text, useApp, useInput, useStdout } from 'ink';
 import { writeFileSync } from 'node:fs';
-import { hostname } from 'node:os';
 import stringWidth from 'string-width';
 import { SessionCard } from './components/SessionCard.js';
 import { useAutoRefresh } from './hooks/useAutoRefresh.js';
@@ -10,33 +9,40 @@ import {
   hideSessions,
   killSession,
   renameSession,
+  reorderSessions,
   replyInBackground,
+  stopSessions,
   togglePinned,
 } from './lib/actions.js';
-import { confirmSubmission } from './lib/confirmation.js';
 import {
   FILTER_MODES,
-  filterModeLabel,
   filterSessions,
   nextFilterMode,
   type SessionFilterMode,
 } from './lib/filter.js';
-import { compactPath, statusIcon, statusLabel, truncate } from './lib/format.js';
+import {
+  compactPath,
+  formatRelativeTime,
+  padToWidth,
+  truncate,
+  wrapText,
+} from './lib/format.js';
 import { selectedViewIndex, sessionLineBudget } from './lib/layout.js';
 import { parseMouseInput } from './lib/mouse.js';
 import { ACTION_FILE } from './lib/runtime.js';
 import { scanDashboard } from './lib/scanner.js';
 import {
-  QODER_GREEN,
-  QODER_LOGO,
-  QODER_MUTED,
-  QODER_PINK,
-  QODER_SURFACE,
+  APP_VERSION,
+  CLAUDE_ATTENTION,
+  CLAUDE_FAILED,
+  CLAUDE_GRAY,
+  CLAUDE_LOGO,
+  CLAUDE_SELECTION_BG,
+  CLAUDE_WHITE,
 } from './lib/theme.js';
 import type { DashboardInfo, GroupMode, SessionInfo, SessionStatus } from './lib/types.js';
 
-const STATUS_ORDER: SessionStatus[] = ['needs_input', 'working', 'completed'];
-const GROUP_MODES: GroupMode[] = ['state', 'folder'];
+const GROUP_MODES: GroupMode[] = ['folder', 'state'];
 
 function positiveNumber(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
@@ -53,12 +59,13 @@ const configuredFilter = process.env.QODER_AGENT_VIEWS_FILTER as SessionFilterMo
 const DEFAULT_FILTER_MODE = configuredFilter && FILTER_MODES.includes(configuredFilter)
   ? configuredFilter
   : 'recent';
-const requestedSpinnerMs = Number(process.env.QODER_AGENT_VIEWS_SPINNER_MS);
-const SPINNER_MS = Number.isFinite(requestedSpinnerMs) && requestedSpinnerMs > 0
-  ? requestedSpinnerMs
-  : 0;
-const HEADER_HEIGHT = QODER_LOGO.length;
-const LIST_MOUSE_START_ROW = HEADER_HEIGHT + 2;
+const LIST_MOUSE_START_ROW = 4;
+
+const STATE_BUCKETS: Array<{ key: string; label: string; statuses: SessionStatus[] }> = [
+  { key: 'needs_input', label: 'Needs input', statuses: ['needs_input'] },
+  { key: 'working', label: 'Working', statuses: ['working'] },
+  { key: 'completed', label: 'Completed', statuses: ['stopped', 'failed', 'completed'] },
+];
 
 interface HeaderItem {
   kind: 'header';
@@ -89,22 +96,35 @@ function isCtrlKey(input: string, key: any, letter: string): boolean {
   return (key.ctrl && input === letter) || input === code;
 }
 
+function sortByManualOrder(values: SessionInfo[]): SessionInfo[] {
+  return values
+    .map((session, index) => ({ session, index }))
+    .sort((a, b) => {
+      const aOrdered = a.session.pinOrder !== undefined ? 1 : 0;
+      const bOrdered = b.session.pinOrder !== undefined ? 1 : 0;
+      return aOrdered - bOrdered
+        || (a.session.pinOrder || 0) - (b.session.pinOrder || 0)
+        || a.index - b.index;
+    })
+    .map(value => value.session);
+}
+
 function createGroups(
   sessions: SessionInfo[],
   mode: GroupMode,
 ): Array<{ key: string; label: string; sessions: SessionInfo[] }> {
   const groups: Array<{ key: string; label: string; sessions: SessionInfo[] }> = [];
-  const pinned = sessions
-    .filter(session => session.isPinned)
-    .sort((a, b) => (a.pinOrder || 0) - (b.pinOrder || 0) || b.updatedAt - a.updatedAt);
+  const pinned = sortByManualOrder(sessions.filter(session => session.isPinned));
   const regular = sessions.filter(session => !session.isPinned);
 
   if (pinned.length > 0) groups.push({ key: 'pinned', label: 'Pinned', sessions: pinned });
 
   if (mode === 'state') {
-    for (const status of STATUS_ORDER) {
-      const values = regular.filter(session => session.status === status);
-      if (values.length > 0) groups.push({ key: status, label: statusLabel(status), sessions: values });
+    for (const bucket of STATE_BUCKETS) {
+      const values = sortByManualOrder(
+        regular.filter(session => bucket.statuses.includes(session.status)),
+      );
+      if (values.length > 0) groups.push({ key: bucket.key, label: bucket.label, sessions: values });
     }
     return groups;
   }
@@ -116,7 +136,7 @@ function createGroups(
     byFolder.set(session.workingDir, values);
   }
   for (const [folder, values] of [...byFolder.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    groups.push({ key: `folder:${folder}`, label: compactPath(folder), sessions: values });
+    groups.push({ key: `folder:${folder}`, label: compactPath(folder), sessions: sortByManualOrder(values) });
   }
   return groups;
 }
@@ -189,21 +209,13 @@ function buildItems(
   return items;
 }
 
-function itemAtMouseRow(
-  items: ViewItem[],
-  row: number,
-  selectedIndex: number,
-  deleteArmed: { key: string; at: number } | null,
-): ViewItem | undefined {
+function itemAtMouseRow(items: ViewItem[], row: number): ViewItem | undefined {
   let currentRow = LIST_MOUSE_START_ROW;
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
     if (item.kind === 'header' && index > 0) currentRow += 1;
     if (row === currentRow) return item;
     currentRow += 1;
-    if (item.kind === 'header' && index === selectedIndex && deleteArmed?.key === item.key) {
-      currentRow += 1;
-    }
   }
   return undefined;
 }
@@ -219,194 +231,146 @@ function Header({
 }): React.ReactElement {
   const awaiting = sessions.filter(session => session.status === 'needs_input').length;
   const working = sessions.filter(session => session.status === 'working').length;
-  const completed = sessions.filter(session => session.status === 'completed').length;
-  const version = dashboard.cliVersion ? `v${dashboard.cliVersion.replace(/^v/, '')}` : '';
-  const hasLogo = width >= 64;
-  const contentWidth = Math.max(20, width - (hasLogo ? 16 : 2));
-  const scope = sessions.length === dashboard.sessions.length
-    ? `${sessions.length} total`
-    : `${sessions.length} shown of ${dashboard.sessions.length}`;
-  const status = `${scope} · ${awaiting} awaiting input · ${working} working · ${completed} completed`;
-
+  const completed = sessions.filter(session =>
+    session.status === 'completed' || session.status === 'failed' || session.status === 'stopped').length;
+  const contextWidth = Math.max(8, width - 11);
   return (
-    <Box gap={3} height={HEADER_HEIGHT} marginBottom={1}>
-      {hasLogo ? (
-        <Box flexDirection="column" width={12}>
-          {QODER_LOGO.map(line => (
-            <Text key={line} color={QODER_GREEN}>{line}</Text>
-          ))}
-        </Box>
-      ) : null}
-      <Box flexDirection="column" width={contentWidth}>
-        <Text> </Text>
-        <Text> </Text>
-        <Text>
-          <Text bold>Qoder Agent Views</Text>
-          {hasLogo && version ? <Text dimColor>{` · Qoder CLI ${version}`}</Text> : null}
+    <Box flexDirection="column" height={3} marginBottom={1}>
+      <Text>
+        <Text color={CLAUDE_LOGO}>▐▛███▜▌</Text>
+        {'   '}
+        <Text bold>Qoder Agent Views</Text>
+        <Text color={CLAUDE_GRAY}>{` v${APP_VERSION}`}</Text>
+      </Text>
+      <Text>
+        <Text color={CLAUDE_LOGO}>▝▜</Text>
+        <Text color={CLAUDE_LOGO} backgroundColor="black">█████</Text>
+        <Text color={CLAUDE_LOGO}>▛▘</Text>
+        {'  '}
+        <Text color={CLAUDE_GRAY}>
+          {truncate(`${dashboard.model} · ${compactPath(dashboard.cwd)}`, contextWidth)}
         </Text>
-        <Text> </Text>
-        <Text><Text bold>Sessions</Text><Text dimColor>{`  ${truncate(status, Math.max(8, contentWidth - 10))}`}</Text></Text>
-      </Box>
+      </Text>
+      <Text>
+        <Text color={CLAUDE_LOGO}>  ▘▘ ▝▝</Text>
+        {'   '}
+        <Text color={CLAUDE_GRAY}>
+          {`${awaiting} awaiting input · ${working} working · ${completed} completed`}
+        </Text>
+      </Text>
     </Box>
   );
 }
 
-function GroupHeader({
-  item,
-  selected,
-  frame,
-  width,
-}: {
-  item: HeaderItem;
-  selected: boolean;
-  frame: number;
-  width: number;
-}): React.ReactElement {
-  const groupKey = item.key.slice(7);
-  const status = STATUS_ORDER.find(value => value === groupKey);
-  const accent = status === 'needs_input'
-    ? 'yellow'
-    : status === 'working'
-      ? QODER_GREEN
-      : QODER_MUTED;
-  const icon = status
-    ? status === 'working' && SPINNER_MS === 0 ? '●' : statusIcon(status, frame)
-    : groupKey === 'pinned'
-      ? '◆'
-      : '▣';
-  const label = status
-    ? item.label
-    : truncate(item.label, Math.max(12, Math.floor(width * 0.6)));
-  const lead = `${selected ? '› ' : '  '}${item.collapsed ? '▸' : '▾'} ${icon} ${label}  ${item.sessions.length}  `;
-  const divider = '─'.repeat(Math.max(6, Math.min(32, width - stringWidth(lead) - 2)));
-
-  return (
-    <Text bold color={accent}>
-      {lead}<Text dimColor>{divider}</Text>
-    </Text>
-  );
-}
-
-function ShortcutHelp({ selected }: { selected?: SessionInfo }): React.ReactElement {
-  return (
-    <Box paddingX={2} flexDirection="row" gap={4}>
-      <Box flexDirection="column">
-        <Text dimColor>ctrl+r to rename</Text>
-        <Text dimColor>ctrl+s state/folder</Text>
-        <Text dimColor>ctrl+e filter scope</Text>
-        <Text dimColor>{selected?.isPinned ? 'ctrl+t to unpin' : 'ctrl+t to pin to top'}</Text>
-        <Text dimColor>ctrl+l to refresh</Text>
-        <Text dimColor>ctrl+f to search</Text>
-      </Box>
-      <Box flexDirection="column">
-        <Text dimColor>space to reply</Text>
-        <Text dimColor>alt+1-9 to open</Text>
-        <Text dimColor>ctrl+↓ focus input</Text>
-        <Text dimColor>ctrl+↑ focus list</Text>
-        <Text dimColor>enter twice to create</Text>
-        <Text dimColor>esc to quit</Text>
-      </Box>
-    </Box>
-  );
-}
-
-function DashboardFooter({
-  action,
-  dashboard,
-  filterMode,
-  groupMode,
-  sessions,
-  searching,
-  width,
-}: {
-  action: string;
-  dashboard: DashboardInfo;
-  filterMode: SessionFilterMode;
-  groupMode: GroupMode;
-  sessions: SessionInfo[];
-  searching: boolean;
-  width: number;
-}): React.ReactElement {
-  const showShortcut = width >= 44;
-  const cleanAction = action
-    .replace(/ · \? shortcuts$/, '')
-    .replace(/^\? shortcuts$/, '') || '↑/↓ to navigate';
-  const actionWidth = Math.max(10, width - (showShortcut ? 20 : 2));
-  const scopeLabel = searching
-    ? `Search ${sessions.length}/${dashboard.sessions.length}`
-    : `${filterModeLabel(filterMode)} ${sessions.length}/${dashboard.sessions.length}`;
-  const nextView = groupMode === 'state' ? 'Folder' : 'State';
-  const nextScope = filterModeLabel(nextFilterMode(filterMode));
-  const metadata = searching
-    ? `${scopeLabel}  ·  includes all loaded sessions  ·  ${dashboard.model}  ·  ${dashboard.permissionLabel}`
-    : `${scopeLabel}  ·  Ctrl+E to ${nextScope}  ·  Ctrl+S to ${nextView} View  ·  ${dashboard.model}  ·  ${dashboard.permissionLabel}`;
-
+function HelpGrid(): React.ReactElement {
+  const rows = [
+    ['shift+↑↓ to reorder', 'ctrl+r to rename', 'ctrl+s to switch views'],
+    ['ctrl+j for newline', '@ to mention', 'ctrl+t to pin to top'],
+    ['alt+1-9 to open', 'esc to quit', '? to close'],
+  ];
+  const columns = [23, 19, 0];
   return (
     <Box flexDirection="column">
-      <Box paddingX={1} height={1}>
-        <Text dimColor>{truncate(cleanAction, actionWidth)}</Text>
-        <Box flexGrow={1} />
-        {showShortcut ? <Text dimColor>? for shortcuts</Text> : null}
-      </Box>
-      <Text dimColor>{'─'.repeat(Math.max(1, width - 1))}</Text>
-      <Box paddingX={1} height={1}>
-        <Text dimColor>{truncate(metadata, Math.max(10, width - 3))}</Text>
-      </Box>
+      {rows.map(row => (
+        <Text key={row[0]} color={CLAUDE_GRAY}>
+          {'  '}
+          {row.map((cell, index) => padToWidth(cell, columns[index])).join('')}
+        </Text>
+      ))}
     </Box>
   );
 }
 
-function Composer({
+function ReplyPeek({
+  session,
+  value,
+  width,
+}: {
+  session: SessionInfo;
+  value: string;
+  width: number;
+}): React.ReactElement {
+  const innerWidth = Math.max(8, width - 4);
+  const preview = session.lastMessagePreview || session.detail || '';
+  const lines = wrapText(preview, innerWidth, 3);
+  return (
+    <Box borderStyle="round" borderColor={CLAUDE_GRAY} flexDirection="column" paddingX={1}>
+      {lines.map(line => <Text key={line} color={CLAUDE_GRAY}>{line}</Text>)}
+      <Text color={CLAUDE_ATTENTION}>{`  waiting ${formatRelativeTime(session.updatedAt)}`}</Text>
+      <Text> </Text>
+      <Text>
+        <Text color={CLAUDE_GRAY}>❯ </Text>
+        {value ? <Text>{value}</Text> : null}
+        <Text inverse> </Text>
+      </Text>
+    </Box>
+  );
+}
+
+function ComposerInput({
   value,
   mode,
-  selected,
-  error,
-  focused,
-  confirming,
-  width,
 }: {
   value: string;
   mode: InputMode;
-  selected?: SessionInfo;
-  error: string | null;
-  focused: boolean;
-  confirming: boolean;
+}): React.ReactElement {
+  const placeholder = mode === 'search'
+    ? 'search sessions'
+    : mode === 'rename'
+      ? 'rename the selected session above'
+      : 'describe a task for a new session';
+  if (!value) {
+    return (
+      <Text>
+        <Text color={CLAUDE_GRAY}>❯ </Text>
+        <Text inverse>{placeholder[0]}</Text>
+        <Text color={CLAUDE_GRAY}>{placeholder.slice(1)}</Text>
+      </Text>
+    );
+  }
+  const lines = value.split('\n');
+  return (
+    <Box flexDirection="column">
+      {lines.map((line, index) => (
+        <Text key={index}>
+          {index === 0 ? '❯ ' : '  '}
+          {line}
+          {index === lines.length - 1 ? <Text inverse> </Text> : null}
+        </Text>
+      ))}
+    </Box>
+  );
+}
+
+function EmptyState({
+  searchQuery,
+  hasSessions,
+  filterMode,
+  width,
+}: {
+  searchQuery: string;
+  hasSessions: boolean;
+  filterMode: SessionFilterMode;
   width: number;
 }): React.ReactElement {
-  const placeholder = mode === 'reply'
-    ? 'Reply to this session'
-    : mode === 'search'
-      ? 'Search sessions'
-      : 'Type a task or @path/to/file';
-  const accent = confirming ? 'yellow' : QODER_PINK;
-  const bar = Math.max(1, width - 1);
-  const inputWidth = Math.max(8, width - 7);
-  const display = mode === 'rename'
-    ? 'rename above'
-    : value
-      ? truncate(value, inputWidth)
-      : placeholder;
-  const cursor = '█';
-  const cursorColor = focused ? 'white' : QODER_MUTED;
-  const occupied = 3 + stringWidth(display) + 1 + (value || mode === 'rename' ? 0 : 1);
-  const fill = ' '.repeat(Math.max(0, bar - occupied));
-  return (
-    <Box flexDirection="column" flexShrink={0}>
-      {mode === 'reply' && selected?.lastMessagePreview ? (
-        <Text dimColor>  ↳ {truncate(selected.lastMessagePreview.replace(/\n/g, ' '), inputWidth)}</Text>
-      ) : null}
-      {error ? <Text color="red">  {truncate(error, Math.max(10, width - 4))}</Text> : null}
-      <Text backgroundColor={QODER_SURFACE}>{' '.repeat(bar)}</Text>
-      <Text backgroundColor={QODER_SURFACE}>
-        {' '}<Text color={accent}>{'> '}</Text>
-        {value || mode === 'rename' ? (
-          <><Text dimColor={mode === 'rename'}>{display}</Text><Text color={cursorColor}>{cursor}</Text></>
-        ) : (
-          <><Text color={cursorColor}>{cursor}</Text>{' '}<Text dimColor>{display}</Text></>
-        )}
-        {fill}
+  if (searchQuery) {
+    return (
+      <Text color={CLAUDE_GRAY}>
+        {`  No sessions match "${truncate(searchQuery, 40)}". Press ctrl+f, then esc to clear.`}
       </Text>
-      <Text backgroundColor={QODER_SURFACE}>{' '.repeat(bar)}</Text>
+    );
+  }
+  if (hasSessions && filterMode === 'focus') {
+    return <Text color={CLAUDE_GRAY}>{'  No sessions need attention. Press ctrl+e for recent.'}</Text>;
+  }
+  const lines = wrapText(
+    'A different way to work with Qoder: hand off a bigger task than you would chat through, and Qoder organizes it in the sections above so you know when it needs you.',
+    Math.max(20, width - 3),
+    4,
+  );
+  return (
+    <Box flexDirection="column" paddingLeft={2}>
+      {lines.map(line => <Text key={line} color={CLAUDE_GRAY}>{line}</Text>)}
     </Box>
   );
 }
@@ -424,20 +388,17 @@ export function App(): React.ReactElement {
     permissionLabel: 'default',
   });
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [groupMode, setGroupMode] = useState<GroupMode>('state');
+  const [groupMode, setGroupMode] = useState<GroupMode>('folder');
   const [filterMode, setFilterMode] = useState<SessionFilterMode>(DEFAULT_FILTER_MODE);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [inputMode, setInputMode] = useState<InputMode>('composer');
   const [inputText, setInputText] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
-  const [composerFocused, setComposerFocused] = useState(false);
-  const [createArmedText, setCreateArmedText] = useState<string | null>(null);
   const [helpMode, setHelpMode] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deleteArmed, setDeleteArmed] = useState<{ key: string; at: number } | null>(null);
   const [exitArmedAt, setExitArmedAt] = useState<number | null>(null);
-  const [frame, setFrame] = useState(0);
   const { trigger, refresh } = useAutoRefresh(REFRESH_MS);
 
   useEffect(() => {
@@ -449,18 +410,6 @@ export function App(): React.ReactElement {
     });
     return () => { cancelled = true; };
   }, [trigger]);
-
-  useEffect(() => {
-    if (SPINNER_MS === 0 || !dashboard.sessions.some(session => session.status === 'working')) return;
-    const timer = setInterval(() => setFrame(value => value + 1), SPINNER_MS);
-    return () => clearInterval(timer);
-  }, [dashboard.sessions]);
-
-  useEffect(() => {
-    if (createArmedText && (inputMode !== 'composer' || createArmedText !== inputText.trim())) {
-      setCreateArmedText(null);
-    }
-  }, [createArmedText, inputMode, inputText]);
 
   useEffect(() => {
     if (inputMode === 'search') setSearchQuery(inputText);
@@ -481,11 +430,11 @@ export function App(): React.ReactElement {
     ].some(value => value.toLocaleLowerCase().includes(query)));
   }, [dashboard.sessions, scopedSessions, searchQuery]);
   const groups = useMemo(() => createGroups(visibleSessions, groupMode), [visibleSessions, groupMode]);
-  const fixedLines = 14
-    + (inputMode === 'reply' ? 1 : 0)
-    + (helpMode ? 3 : 0)
-    + (error ? 1 : 0)
-    + (deleteArmed?.key.startsWith('header:') ? 1 : 0);
+  const composerHeight = inputMode === 'reply'
+    ? 8
+    : Math.max(1, inputText.split('\n').length);
+  const hintsHeight = helpMode ? 3 : 1;
+  const fixedLines = 4 + 1 + composerHeight + 1 + hintsHeight + (error ? 1 : 0);
   const items = useMemo(
     () => buildItems(groups, collapsed, expanded, sessionLineBudget(termHeight, fixedLines)),
     [groups, collapsed, expanded, termHeight, fixedLines],
@@ -525,14 +474,11 @@ export function App(): React.ReactElement {
   }, [exitArmedAt]);
 
   const requestAttach = useCallback((session: SessionInfo) => {
-    const interactiveTmux = session.tmuxName && !session.tmuxName.startsWith('qoder-agent-');
-    if (session.isPending) {
-      setError(session.isRunning
-        ? 'This Qoder session is still starting; wait for it to finish before opening.'
-        : 'This background task did not create a Qoder session; inspect its log or delete the row.');
+    if (session.isPending && !session.isRunning) {
+      setError('This background task did not create a Qoder session; inspect its log or delete the row.');
       return;
     }
-    if (session.status === 'working' && !interactiveTmux) {
+    if (!session.tmuxName && (session.isPending || session.status === 'working')) {
       setError('This Qoder session is still working; wait for it to finish before opening or replying.');
       return;
     }
@@ -546,11 +492,21 @@ export function App(): React.ReactElement {
   }, [exit]);
 
   const handleDelete = useCallback((item: ViewItem) => {
+    const sessions = item.kind === 'session'
+      ? [item.session]
+      : item.kind === 'header'
+        ? item.sessions
+        : [];
     if (!deleteArmed || deleteArmed.key !== item.key || Date.now() - deleteArmed.at > 5000) {
+      const running = sessions.filter(session =>
+        session.isRunning || session.status === 'working');
+      if (running.length > 0) {
+        stopSessions(running);
+        refresh();
+      }
       setDeleteArmed({ key: item.key, at: Date.now() });
       return;
     }
-    const sessions = item.kind === 'session' ? [item.session] : item.kind === 'header' ? item.sessions : [];
     for (const session of sessions) killSession(session);
     hideSessions(sessions.map(session => session.id));
     setDeleteArmed(null);
@@ -558,7 +514,6 @@ export function App(): React.ReactElement {
   }, [deleteArmed, refresh]);
 
   const activateItem = useCallback((item: ViewItem) => {
-    setComposerFocused(false);
     setSelectedKey(item.key);
     if (item.kind === 'header') {
       const groupKey = item.key.slice(7);
@@ -580,7 +535,7 @@ export function App(): React.ReactElement {
     const mouseInput = parseMouseInput(input);
     if (mouseInput.recognized) {
       if (mouseInput.click && inputMode === 'composer' && !helpMode && !inputText) {
-        const clicked = itemAtMouseRow(items, mouseInput.click.y, selectedIndex, deleteArmed);
+        const clicked = itemAtMouseRow(items, mouseInput.click.y);
         if (clicked) activateItem(clicked);
       }
       return;
@@ -601,11 +556,9 @@ export function App(): React.ReactElement {
         setSearchQuery('');
         setInputMode('composer');
         setInputText('');
-        setComposerFocused(false);
       } else if (key.return) {
         setInputMode('composer');
         setInputText('');
-        setComposerFocused(false);
       } else if (key.backspace || key.delete) {
         setInputText(value => value.slice(0, -1));
       } else if (input && !key.ctrl && !key.meta) {
@@ -619,7 +572,7 @@ export function App(): React.ReactElement {
         setInputMode('composer');
         setInputText('');
       } else if (key.return) {
-        if (selectedSession) renameSession(selectedSession.id, inputText);
+        if (selectedSession && inputText.trim()) renameSession(selectedSession.id, inputText);
         setInputMode('composer');
         setInputText('');
         refresh();
@@ -637,7 +590,6 @@ export function App(): React.ReactElement {
       } else if (key.escape || (input === ' ' && !inputText)) {
         setInputMode('composer');
         setInputText('');
-        setComposerFocused(false);
       } else if (key.return) {
         if (!selectedSession) return;
         if (selectedSession.isRunning || selectedSession.status === 'working') {
@@ -652,7 +604,6 @@ export function App(): React.ReactElement {
           replyInBackground(selectedSession, inputText.trim());
           setInputMode('composer');
           setInputText('');
-          setComposerFocused(false);
           refresh();
         } catch (reason) {
           setError(reason instanceof Error ? reason.message : String(reason));
@@ -666,18 +617,9 @@ export function App(): React.ReactElement {
     }
 
     if (key.escape) {
-      if (createArmedText) setCreateArmedText(null);
-      else if (inputText) setInputText('');
+      if (inputText) setInputText('');
       else if (searchQuery) setSearchQuery('');
       else exit();
-      return;
-    }
-    if (key.ctrl && key.downArrow) {
-      setComposerFocused(true);
-      return;
-    }
-    if (key.ctrl && key.upArrow) {
-      setComposerFocused(false);
       return;
     }
     if (isCtrlKey(input, key, 'l')) {
@@ -687,18 +629,15 @@ export function App(): React.ReactElement {
     if (isCtrlKey(input, key, 'f') && !inputText) {
       setInputMode('search');
       setInputText(searchQuery);
-      setComposerFocused(true);
       return;
     }
     if (isCtrlKey(input, key, 'e') && !inputText) {
       setFilterMode(value => nextFilterMode(value));
-      setComposerFocused(false);
       setSelectedKey(null);
       return;
     }
     if (isCtrlKey(input, key, 's')) {
       setGroupMode(value => GROUP_MODES[(GROUP_MODES.indexOf(value) + 1) % GROUP_MODES.length]);
-      setComposerFocused(false);
       setSelectedKey(null);
       return;
     }
@@ -708,7 +647,7 @@ export function App(): React.ReactElement {
     }
     if (isCtrlKey(input, key, 'r') && selectedSession) {
       setInputMode('rename');
-      setInputText(selectedSession.displayName);
+      setInputText('');
       return;
     }
     if (isCtrlKey(input, key, 't') && selectedSession) {
@@ -720,19 +659,32 @@ export function App(): React.ReactElement {
       handleDelete(selectedItem);
       return;
     }
+    if (key.shift && (key.upArrow || key.downArrow) && !inputText && selectedSession) {
+      const group = groups.find(candidate =>
+        candidate.sessions.some(session => session.id === selectedSession.id));
+      if (group) {
+        const ids = group.sessions.map(session => session.id);
+        const index = ids.indexOf(selectedSession.id);
+        const target = index + (key.upArrow ? -1 : 1);
+        if (target >= 0 && target < ids.length) {
+          [ids[index], ids[target]] = [ids[target], ids[index]];
+          reorderSessions(ids);
+          refresh();
+        }
+      }
+      return;
+    }
     if (key.meta && /^[1-9]$/.test(input)) {
       const target = items.filter((item): item is SessionItem => item.kind === 'session')[Number(input) - 1];
       if (target) requestAttach(target.session);
       return;
     }
     if (!inputText && (key.upArrow || key.downArrow)) {
-      setComposerFocused(false);
       const delta = key.upArrow ? -1 : 1;
       const next = Math.max(0, Math.min(items.length - 1, selectedIndex + delta));
       setSelectedKey(items[next]?.key || null);
       return;
     }
-    if (input === ' ' && !inputText && composerFocused) return;
     if (input === ' ' && !inputText && selectedSession) {
       if (selectedSession.isRunning || selectedSession.status === 'working') {
         setError('This Qoder session is still working; wait for it to finish before replying.');
@@ -740,46 +692,39 @@ export function App(): React.ReactElement {
       }
       setInputMode('reply');
       setInputText('');
-      setComposerFocused(true);
+      return;
+    }
+    if (isCtrlKey(input, key, 'j')) {
+      setInputText(value => `${value}\n`);
       return;
     }
     if (key.return) {
       if (inputText.trim()) {
-        const confirmation = confirmSubmission(inputText, createArmedText);
-        if (!confirmation.confirmed) {
-          setCreateArmedText(confirmation.armedPrompt);
-          return;
-        }
         try {
           createBackgroundTask(inputText.trim(), process.cwd());
           setInputText('');
-          setCreateArmedText(null);
-          setComposerFocused(false);
           refresh();
         } catch (reason) {
           setError(reason instanceof Error ? reason.message : String(reason));
         }
         return;
       }
-      if (!composerFocused && selectedItem) activateItem(selectedItem);
+      if (selectedItem) activateItem(selectedItem);
       return;
     }
     if (key.backspace || key.delete) {
-      setComposerFocused(true);
       setInputText(value => value.slice(0, -1));
       return;
     }
     if (input && !key.ctrl && !key.meta) {
-      setComposerFocused(true);
       setInputText(value => value + input);
     }
   }, [
     activateItem,
-    composerFocused,
-    createArmedText,
     deleteArmed,
     exit,
     exitArmedAt,
+    groups,
     handleDelete,
     helpMode,
     inputMode,
@@ -795,13 +740,16 @@ export function App(): React.ReactElement {
 
   useInput(handleInput);
 
-  const maxName = Math.max(18, ...dashboard.sessions.map(session => stringWidth(session.displayName) + 4));
-  const labelWidth = Math.min(Math.floor(width * 0.52), maxName);
-  const detailWidth = Math.max(8, width - labelWidth - 7);
+  const maxName = Math.max(18, ...dashboard.sessions.map(session => stringWidth(session.displayName) + 2));
+  const labelWidth = Math.min(Math.floor(width * 0.45), maxName);
   const armedKey = deleteArmed?.key;
-  const headerDeleteArmed = !composerFocused && selectedItem?.kind === 'header' && armedKey === selectedItem.key;
-  const footerAction = exitArmedAt
-    ? `Press Ctrl-C again to exit${dashboard.sessions.some(session => session.status !== 'completed') ? ' · sessions keep running' : ''}`
+  const headerIndices = items
+    .map((item, index) => (item.kind === 'header' ? index : -1))
+    .filter(index => index >= 0);
+  const activeHeaderIndex = Math.max(-1, ...headerIndices.filter(index => index <= selectedIndex));
+  const attachable = Boolean(selectedSession?.tmuxName);
+  const hints = exitArmedAt
+    ? `ctrl+c again to exit${dashboard.sessions.some(session => session.status === 'working') ? ' · sessions keep running' : ''}`
     : deleteArmed
       ? 'ctrl+x to confirm'
       : inputMode === 'rename'
@@ -810,53 +758,53 @@ export function App(): React.ReactElement {
           ? inputText ? 'enter to send · esc to close' : 'enter to open · space to close · ctrl+x to delete'
           : inputMode === 'search'
             ? 'enter to apply · esc to clear search'
-          : inputText
-            ? createArmedText === inputText.trim() ? 'enter again to create · esc to edit' : 'enter to confirm · esc to clear'
-            : composerFocused
-              ? 'input focused · ctrl+↑ to list · ? shortcuts'
+            : inputText
+              ? 'enter to create · esc to clear'
               : selectedItem?.kind === 'header'
-                ? `enter to ${selectedItem.collapsed ? 'expand' : 'collapse'} · ? shortcuts`
+                ? `enter to ${selectedItem.collapsed ? 'expand' : 'collapse'} · ? for shortcuts`
                 : selectedItem?.kind === 'fold'
-                  ? 'enter to show all · ? shortcuts'
+                  ? 'enter to show all · ? for shortcuts'
                   : selectedSession
-                    ? selectedSession.status === 'working' && (!selectedSession.tmuxName || selectedSession.tmuxName.startsWith('qoder-agent-'))
-                      ? 'session is working · wait to open or reply · ? shortcuts'
-                      : 'enter to open · space to reply · ? shortcuts'
-                    : '? shortcuts';
-  const shellUser = process.env.USER || process.env.LOGNAME || 'user';
-  const shellHost = hostname();
-  const shellPathWidth = Math.max(4, width - stringWidth(`[${shellUser}@${shellHost} ]`) - 2);
-  const shellPath = truncate(dashboard.cwd, shellPathWidth);
+                    ? selectedSession.status === 'working'
+                      ? attachable
+                        ? 'enter to open · ctrl+x to stop · ? for shortcuts'
+                        : 'ctrl+x to stop · ? for shortcuts'
+                      : selectedSession.status === 'failed'
+                        ? 'space to reply · ctrl+x to delete · ? for shortcuts'
+                        : selectedSession.status === 'needs_input'
+                          ? 'enter to open · space to reply · ctrl+x to delete · ? for shortcuts'
+                          : 'enter to resume · space to reply · ctrl+x to delete · ? for shortcuts'
+                    : '? for shortcuts';
+  const divider = '─'.repeat(Math.max(1, width));
 
   return (
-    <Box flexDirection="column" flexGrow={1} paddingTop={1}>
-      <Header dashboard={dashboard} sessions={visibleSessions} width={width} />
+    <Box flexDirection="column" flexGrow={1}>
+      <Header dashboard={dashboard} sessions={dashboard.sessions} width={width} />
       <Box flexDirection="column" flexGrow={1}>
         {items.length === 0 ? (
-          <Box paddingLeft={1}>
-            <Text dimColor>
-              {searchQuery
-                ? `No sessions match "${truncate(searchQuery, 40)}". Press Ctrl-F, then Esc to clear.`
-                : dashboard.sessions.length > 0 && filterMode === 'focus'
-                  ? 'No sessions need attention. Press Ctrl-E to switch to Recent.'
-                  : 'No Qoder sessions yet. Describe a task below to start one.'}
-            </Text>
-          </Box>
+          <EmptyState
+            searchQuery={searchQuery.trim()}
+            hasSessions={dashboard.sessions.length > 0}
+            filterMode={filterMode}
+            width={width}
+          />
         ) : items.map((item, index) => {
-          const selected = !composerFocused && index === selectedIndex;
+          const selected = index === selectedIndex;
           if (item.kind === 'header') {
             return (
-              <Box key={item.key} marginTop={index > 0 ? 1 : 0} flexDirection="column">
-                <GroupHeader item={item} selected={selected} frame={frame} width={width} />
-                {headerDeleteArmed && selected ? <Text color="red">    ctrl+x again to delete all</Text> : null}
+              <Box key={item.key} marginTop={index > 0 ? 1 : 0}>
+                <Text bold={index === activeHeaderIndex} color={CLAUDE_GRAY}>{item.label}</Text>
               </Box>
             );
           }
           if (item.kind === 'fold') {
             return (
-              <Text key={item.key} bold={selected} dimColor={!selected}>
-                <Text color={selected ? QODER_PINK : undefined}>{selected ? '› ' : '  '}</Text>
-                … {item.hidden} more
+              <Text
+                key={item.key}
+                color={selected ? CLAUDE_WHITE : CLAUDE_GRAY}
+                backgroundColor={selected ? CLAUDE_SELECTION_BG : undefined}
+              >
+                {padToWidth(`… ${item.hidden} more`, width)}
               </Text>
             );
           }
@@ -866,44 +814,27 @@ export function App(): React.ReactElement {
               session={item.session}
               isSelected={selected}
               labelWidth={labelWidth}
-              detailWidth={detailWidth}
+              width={width}
+              showStatus={groupMode === 'folder'}
               renameDraft={inputMode === 'rename' && selected ? inputText : undefined}
               deleteArmed={armedKey === item.key}
             />
           );
         })}
       </Box>
-      {helpMode ? (
-        <ShortcutHelp selected={selectedSession} />
+      {error ? <Text color={CLAUDE_FAILED}>{`  ${truncate(error, Math.max(8, width - 2))}`}</Text> : null}
+      <Text dimColor>{divider}</Text>
+      {inputMode === 'reply' && selectedSession ? (
+        <ReplyPeek session={selectedSession} value={inputText} width={width} />
       ) : (
-        <DashboardFooter
-          action={footerAction}
-          dashboard={dashboard}
-          filterMode={filterMode}
-          groupMode={groupMode}
-          sessions={visibleSessions}
-          searching={Boolean(searchQuery.trim())}
-          width={width}
-        />
+        <ComposerInput value={inputText} mode={inputMode} />
       )}
-      <Composer
-        value={inputText}
-        mode={inputMode}
-        selected={selectedSession}
-        error={error}
-        focused={inputMode !== 'composer' || composerFocused}
-        confirming={inputMode === 'composer' && createArmedText === inputText.trim()}
-        width={width}
-      />
-      <Box paddingLeft={1} height={1}>
-        <Text>
-          <Text dimColor>[</Text>
-          <Text color={QODER_GREEN}>{shellUser}</Text>
-          <Text color={QODER_PINK}>@{shellHost}</Text>
-          {' '}<Text underline dimColor>{shellPath}</Text>
-          <Text dimColor>]</Text>
-        </Text>
-      </Box>
+      <Text dimColor>{divider}</Text>
+      {helpMode ? (
+        <HelpGrid />
+      ) : (
+        <Text color={CLAUDE_GRAY}>{`  ${truncate(hints, Math.max(4, width - 2))}`}</Text>
+      )}
     </Box>
   );
 }
