@@ -43,22 +43,49 @@ function tmuxExists(name: string): boolean {
   }
 }
 
-function currentLeftBinding(): string | null {
+const LEFT_USER_KEY = 'user-keys[250]';
+const LEFT_USER_KEY_NAME = 'User250';
+
+function currentBinding(keyName: string): string | null {
   try {
     const bindings = tmux(['list-keys', '-T', 'root'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).toString().trim();
-    return bindings.split('\n').find(line => /^bind-key\s+-T\s+root\s+Left\b/.test(line)) || null;
+    const pattern = new RegExp(`^bind-key\\s+-T\\s+root\\s+${keyName}\\b`);
+    return bindings.split('\n').find(line => pattern.test(line)) || null;
   } catch {
     return null;
   }
 }
 
-function restoreLeftBinding(binding: string | null): void {
+function isOwnDetach(binding: string | null): boolean {
+  return Boolean(binding) && /detach-client\s*$/.test(binding as string);
+}
+
+function restoreBinding(keyName: string, previous: string | null): void {
   try {
-    if (binding) tmux(['source-file', '-'], { input: `${binding}\n` });
-    else tmux(['unbind-key', '-n', 'Left'], { stdio: 'ignore' });
+    if (previous && !isOwnDetach(previous)) tmux(['source-file', '-'], { input: `${previous}\n` });
+    else tmux(['unbind-key', '-n', keyName], { stdio: 'ignore' });
+  } catch {}
+}
+
+function currentUserKeyValue(): string | null {
+  try {
+    const value = tmux(['show', '-s', '-v', LEFT_USER_KEY], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).toString();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+function restoreUserKeyValue(previous: string | null): void {
+  try {
+    if (previous) tmux(['set', '-s', LEFT_USER_KEY, previous], { stdio: 'ignore' });
+    else tmux(['set', '-s', '-u', LEFT_USER_KEY], { stdio: 'ignore' });
   } catch {}
 }
 
@@ -110,12 +137,18 @@ function attachSession(action: AttachAction): void {
     tmux(['new-session', '-d', '-s', name, '-c', action.cwd, command], { stdio: 'ignore' });
   }
 
-  const previousLeftBinding = currentLeftBinding();
+  const previousLeftBinding = currentBinding('Left');
+  const previousUserLeftBinding = currentBinding(LEFT_USER_KEY_NAME);
+  const previousUserKeyValue = currentUserKeyValue();
   try {
+    tmux(['set', '-s', LEFT_USER_KEY, '\\eOD'], { stdio: 'ignore' });
     tmux(['bind-key', '-n', 'Left', 'detach-client'], { stdio: 'ignore' });
+    tmux(['bind-key', '-n', LEFT_USER_KEY_NAME, 'detach-client'], { stdio: 'ignore' });
     tmux(['attach', '-t', name], { stdio: 'inherit', env: attachEnvironment() });
   } finally {
-    restoreLeftBinding(previousLeftBinding);
+    restoreBinding('Left', previousLeftBinding);
+    restoreBinding(LEFT_USER_KEY_NAME, previousUserLeftBinding);
+    restoreUserKeyValue(previousUserKeyValue);
   }
 }
 
